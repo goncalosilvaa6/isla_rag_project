@@ -1,61 +1,59 @@
 import os
+import time
+from pathlib import Path
 import requests
+from dotenv import load_dotenv
 from retriever import search_relevant_chunks
 
-# COLA A TUA CHAVE DA GROQ AQUI (Começa por gsk_...):
-GROQ_API_KEY = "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"
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+_CACHED_MODEL = None
 
 def get_best_groq_model(api_key):
-    """Escolhe automaticamente um modelo de texto válido da lista de modelos ativos na tua conta."""
+    """Obtém e guarda em cache o modelo de texto ativo na Groq."""
+    global _CACHED_MODEL
+    if _CACHED_MODEL is not None:
+        return _CACHED_MODEL
+
     url = "https://api.groq.com/openai/v1/models"
     headers = {"Authorization": f"Bearer {api_key.strip()}"}
-    
-    try:
-        response = requests.get(url, headers=headers)
-        if response.status_code == 200:
-            models_data = response.json().get("data", [])
-            model_ids = [m["id"] for m in models_data]
-            
-            # Lista de modelos de texto compatíveis detetados na tua conta
-            preferred_models = [
-                "openai/gpt-oss-120b",
-                "qwen/qwen3.8-27b",
-                "openai/gpt-oss-20b",
-                "allam-2-7b"
-            ]
-            
-            for model in preferred_models:
-                if model in model_ids:
-                    return model
-                    
-            # Fallback: Seleciona o primeiro modelo que não seja de áudio nem de proteção
-            for m_id in model_ids:
-                if not any(x in m_id.lower() for x in ["whisper", "guard", "orpheus"]):
-                    return m_id
-            return model_ids[0]
-        else:
-            print(f"[ERRO DE AUTENTICAÇÃO - HTTP {response.status_code}]: {response.text}")
-            return None
-    except Exception as e:
-        print(f"[ERRO DE CONEXÃO]: {e}")
-        return None
 
-def generate_rag_answer(query, top_k=3):
-    """Procura os chunks relevantes no ChromaDB e gera a resposta final via Groq API."""
-    
-    # 1. Selecionar o modelo de texto correto
-    model_name = get_best_groq_model(GROQ_API_KEY)
-    if not model_name:
-        raise RuntimeError("Impossível prosseguir sem um modelo ativo na Groq.")
-        
-    print(f"-> A utilizar o modelo de texto ativo: '{model_name}'")
+    response = requests.get(url, headers=headers, timeout=15)
+    if response.status_code != 200:
+        raise RuntimeError(f"Erro de autenticação Groq (HTTP {response.status_code}): {response.text}")
 
-    # 2. Recuperar os excertos mais semelhantes do ChromaDB
-    chunks = search_relevant_chunks(query, top_k=top_k)
+    model_ids = [m["id"] for m in response.json().get("data", [])]
+    preferred_models = [
+        "openai/gpt-oss-120b",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-20b"
+    ]
+
+    for model in preferred_models:
+        if model in model_ids:
+            _CACHED_MODEL = model
+            return _CACHED_MODEL
+
+    for m_id in model_ids:
+        if not any(x in m_id.lower() for x in ["whisper", "guard", "orpheus"]):
+            _CACHED_MODEL = m_id
+            return _CACHED_MODEL
+
+    raise RuntimeError("Nenhum modelo de texto disponível na conta Groq.")
+
+def generate_answer_from_chunks(query, chunks, temperatura=0.1):
+    """Gera a resposta via Groq API a partir de chunks já recuperados, com retry para HTTP 429."""
+    if not GROQ_API_KEY:
+        raise ValueError("GROQ_API_KEY não encontrada. Cria o ficheiro .env na raiz do projeto.")
+
     if not chunks:
-        return "Não foram encontrados documentos relevantes na base de dados.", []
+        return "Não encontro essa informação nos regulamentos disponibilizados."
 
-    # 3. Formatar o contexto documental para o Prompt
+    model_name = get_best_groq_model(GROQ_API_KEY)
+
     context_text = ""
     for idx, chunk in enumerate(chunks, start=1):
         context_text += (
@@ -65,24 +63,18 @@ def generate_rag_answer(query, top_k=3):
             f"Texto: {chunk['text']}\n"
         )
 
-    # 4. Construir o Prompt com Guardrails
-    system_prompt = f"""És um assistente académico oficial do ISLA - Gaia. 
-Responde à pergunta do utilizador utilizando EXCLUSIVAMENTE o contexto fornecido abaixo.
+    system_instruction = (
+        "És um assistente académico oficial do ISLA - Gaia. "
+        "Responde à pergunta do utilizador utilizando EXCLUSIVAMENTE o contexto fornecido.\n\n"
+        "REGRAS OBRIGATÓRIAS:\n"
+        "1. Se a resposta não estiver contida no contexto, responde rigorosamente: "
+        "\"Não encontro essa informação nos regulamentos disponibilizados.\"\n (não acrescentes fontes nem mais nenhum texto).\n"
+        "2. Não inventes factos, datas, contactos nem regras que não estejam explícitas no texto.\n"
+        "3. APENAS quando encontrares a resposta no contexto, indica a fonte (Nome do Documento e Página) no final."
+    )
 
-REGRAS OBRIGATÓRIAS:
-1. Se a resposta não estiver contida no contexto, responde rigorosamente: "Não encontro essa informação nos regulamentos disponibilizados."
-2. Não inventes factos, datas, contactos nem regras que não estejam explícitas no texto.
-3. Indica SEMPRE a fonte (Nome do Documento e Página) no final da tua resposta.
+    user_content = f"CONTEXTO DOS REGULAMENTOS:\n{context_text}\n\nPERGUNTA DO UTILIZADOR:\n{query}"
 
-CONTEXTO DOS REGULAMENTOS:
-{context_text}
-
-PERGUNTA DO UTILIZADOR:
-{query}
-
-RESPOSTA:"""
-
-    # 5. Enviar pedido de geração de texto à Groq
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY.strip()}",
@@ -90,22 +82,38 @@ RESPOSTA:"""
     }
     payload = {
         "model": model_name,
-        "messages": [{"role": "user", "content": system_prompt}],
-        "temperature": 0.1
+        "messages": [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": user_content}
+        ],
+        "temperature": temperatura
     }
-    
-    response = requests.post(url, headers=headers, json=payload)
-    if response.status_code == 200:
-        return response.json()["choices"][0]["message"]["content"], chunks
-    else:
+
+    for tentativa in range(5):
+        response = requests.post(url, headers=headers, json=payload, timeout=30)
+        if response.status_code == 200:
+            return response.json()["choices"][0]["message"]["content"].strip()
+        if response.status_code == 429:
+            espera = float(response.headers.get("retry-after", 5)) + 1.0
+            print(f"[Rate Limit Groq] A aguardar {espera:.1f}s antes de repetir...")
+            time.sleep(espera)
+            continue
         raise RuntimeError(f"Erro na geração (HTTP {response.status_code}): {response.text}")
 
+    raise RuntimeError("Excedido o número máximo de tentativas após HTTP 429.")
+
+def generate_rag_answer(query, top_k=3, temperatura=0.1):
+    """Pipeline completo: recupera chunks e gera resposta."""
+    chunks = search_relevant_chunks(query, top_k=top_k)
+    answer = generate_answer_from_chunks(query, chunks, temperatura=temperatura)
+    return answer, chunks
+
 if __name__ == "__main__":
-    test_query = "Qual é o endereço de e-mail para contactar a Comissão de Ética do ISLA?"
-    print(f"--- Pergunta: '{test_query}' ---\n")
-    
-    answer, sources = generate_rag_answer(test_query, top_k=3)
-    
-    print("\n=== RESPOSTA DA IA Generativa (Groq) ===")
-    print(answer)
-    print("========================================")
+    perguntas_demo = [
+        "Qual é o endereço de e-mail para contactar a Comissão de Ética do ISLA?",
+        "Qual é o valor da propina mensal da Licenciatura em Engenharia Informática no ISLA-Gaia?"
+    ]
+    for q in perguntas_demo:
+        print(f"\n=== PERGUNTA: {q} ===")
+        answer, _ = generate_rag_answer(q, top_k=3, temperatura=0.1)
+        print(f"RESPOSTA:\n{answer}\n" + "-" * 60)

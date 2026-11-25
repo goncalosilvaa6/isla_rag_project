@@ -1,63 +1,45 @@
-import os
+from pathlib import Path
 import chromadb
 from chromadb.utils import embedding_functions
-from ingest import RAW_DATA_DIR, extract_pages_from_pdfs, create_chunks
+from ingest import extract_pages_from_pdfs, create_chunks
 
-# Diretório onde o ChromaDB vai guardar os dados no teu disco
-CHROMA_PATH = "chromadb_storage"
+BASE_DIR = Path(__file__).resolve().parent.parent
+RAW_DATA_DIR = BASE_DIR / "data" / "raw"
+CHROMA_PATH = str(BASE_DIR / "chromadb_storage")
 COLLECTION_NAME = "isla_regulamentos"
 
-def build_vector_store():
-    """Gera embeddings dos chunks e armazena-os no ChromaDB."""
-    
-    # 1. Obter os chunks de texto a partir do ingest.py
+def build_vector_store(chunk_size=500, chunk_overlap=50):
+    """Gera embeddings dos chunks e armazena-os no ChromaDB com distância cossenual."""
     print("--- 1. Carregar Chunks ---")
-    pages = extract_pages_from_pdfs(RAW_DATA_DIR)
-    chunks = create_chunks(pages, chunk_size=500, chunk_overlap=50)
+    pages = extract_pages_from_pdfs(str(RAW_DATA_DIR))
+    chunks = create_chunks(pages, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
     print(f"Prontos para indexar: {len(chunks)} chunks.\n")
 
-    # 2. Configurar o Modelo de Embeddings (Gratuito e Local)
     print("--- 2. A carregar o Modelo de Embeddings (all-MiniLM-L6-v2) ---")
     sentence_transformer_ef = embedding_functions.SentenceTransformerEmbeddingFunction(
         model_name="all-MiniLM-L6-v2"
     )
 
-    # 3. Inicializar a Base de Dados Vetorial ChromaDB
     client = chromadb.PersistentClient(path=CHROMA_PATH)
-    
-    # Se a coleção já existir de testes anteriores, apaga para recriar limpa
     try:
         client.delete_collection(name=COLLECTION_NAME)
     except Exception:
         pass
 
+    # hnsw:space = cosine alinha o código com a teoria do relatório (distância cossenual)
     collection = client.create_collection(
         name=COLLECTION_NAME,
-        embedding_function=sentence_transformer_ef
+        embedding_function=sentence_transformer_ef,
+        metadata={"hnsw:space": "cosine"}
     )
 
-    # 4. Preparar os dados para inserir no ChromaDB
-    documents = []
-    metadatas = []
-    ids = []
+    documents = [c["text"] for c in chunks]
+    metadatas = [{"documento": c["documento"], "pagina": c["pagina"]} for c in chunks]
+    ids = [f"id_{idx}" for idx in range(len(chunks))]
 
-    for idx, chunk in enumerate(chunks):
-        documents.append(chunk["text"])
-        metadatas.append({
-            "documento": chunk["documento"],
-            "pagina": chunk["pagina"]
-        })
-        ids.append(f"id_{idx}")
-
-    # 5. Guardar tudo na base de dados
     print("--- 3. A Inserir os Vetores no ChromaDB ---")
-    collection.add(
-        documents=documents,
-        metadatas=metadatas,
-        ids=ids
-    )
-
-    print(f"Sucesso! {collection.count()} vetores guardados na pasta '{CHROMA_PATH}'.\n")
+    collection.add(documents=documents, metadatas=metadatas, ids=ids)
+    print(f"Sucesso! {collection.count()} vetores guardados em '{CHROMA_PATH}'.\n")
     return collection
 
 if __name__ == "__main__":
