@@ -1,46 +1,44 @@
-from pathlib import Path
+import argparse
 import chromadb
-from chromadb.utils import embedding_functions
+from config import CHROMA_PATH, COLLECTION_NAME, EMBEDDING_MODEL, CHUNK_SIZE, CHUNK_OVERLAP
+from embeddings import encode
 from ingest import extract_pages_from_pdfs, create_chunks
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-RAW_DATA_DIR = BASE_DIR / "data" / "raw"
-CHROMA_PATH = str(BASE_DIR / "chromadb_storage")
-COLLECTION_NAME = "isla_regulamentos"
 
-def build_vector_store(chunk_size=500, chunk_overlap=50):
-    """Gera embeddings dos chunks e armazena-os no ChromaDB com distância cossenual."""
-    print("--- 1. Carregar Chunks ---")
-    pages = extract_pages_from_pdfs(str(RAW_DATA_DIR))
+def build_vector_store(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP, model_name=EMBEDDING_MODEL):
+    """Gera embeddings dos chunks e guarda-os no ChromaDB com distância cosseno."""
+    print("--- 1. Extração, limpeza e chunking ---")
+    pages = extract_pages_from_pdfs()
     chunks = create_chunks(pages, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-    print(f"Prontos para indexar: {len(chunks)} chunks.\n")
+    print(f"{len(chunks)} chunks (size={chunk_size}, overlap={chunk_overlap}).")
 
-    print("--- 2. A carregar o Modelo de Embeddings (all-MiniLM-L6-v2) ---")
-    sentence_transformer_ef = embedding_functions.SentenceTransformerEmbeddingFunction(
-        model_name="all-MiniLM-L6-v2"
-    )
+    print(f"--- 2. Embeddings ({model_name}) ---")
+    vectors = encode([c["text"] for c in chunks], model_name, kind="passage")
 
     client = chromadb.PersistentClient(path=CHROMA_PATH)
     try:
         client.delete_collection(name=COLLECTION_NAME)
     except Exception:
         pass
-
-    # hnsw:space = cosine alinha o código com a teoria do relatório (distância cossenual)
+    # O modelo fica nos metadados da coleção para o retriever usar o mesmo (evita incoerências)
     collection = client.create_collection(
         name=COLLECTION_NAME,
-        embedding_function=sentence_transformer_ef,
-        metadata={"hnsw:space": "cosine"}
+        metadata={"hnsw:space": "cosine", "embedding_model": model_name},
     )
-
-    documents = [c["text"] for c in chunks]
-    metadatas = [{"documento": c["documento"], "pagina": c["pagina"]} for c in chunks]
-    ids = [f"id_{idx}" for idx in range(len(chunks))]
-
-    print("--- 3. A Inserir os Vetores no ChromaDB ---")
-    collection.add(documents=documents, metadatas=metadatas, ids=ids)
-    print(f"Sucesso! {collection.count()} vetores guardados em '{CHROMA_PATH}'.\n")
+    collection.add(
+        embeddings=vectors,
+        documents=[c["text"] for c in chunks],
+        metadatas=[{"documento": c["documento"], "pagina": c["pagina"]} for c in chunks],
+        ids=[f"id_{i}" for i in range(len(chunks))],
+    )
+    print(f"--- 3. {collection.count()} vetores guardados em '{CHROMA_PATH}' ---")
     return collection
 
+
 if __name__ == "__main__":
-    build_vector_store()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--chunk-size", type=int, default=CHUNK_SIZE)
+    ap.add_argument("--overlap", type=int, default=CHUNK_OVERLAP)
+    ap.add_argument("--model", default=EMBEDDING_MODEL)
+    a = ap.parse_args()
+    build_vector_store(a.chunk_size, a.overlap, a.model)

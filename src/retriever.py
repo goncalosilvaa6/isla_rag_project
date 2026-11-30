@@ -1,45 +1,34 @@
-from pathlib import Path
 import chromadb
-from chromadb.utils import embedding_functions
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-CHROMA_PATH = str(BASE_DIR / "chromadb_storage")
-COLLECTION_NAME = "isla_regulamentos"
+from config import CHROMA_PATH, COLLECTION_NAME
+from embeddings import encode
 
 _COLLECTION = None
 
+
 def get_vector_collection():
-    """Carrega o modelo de embeddings e a coleção ChromaDB apenas uma vez."""
+    """Carrega a coleção ChromaDB uma só vez."""
     global _COLLECTION
     if _COLLECTION is None:
-        sentence_transformer_ef = embedding_functions.SentenceTransformerEmbeddingFunction(
-            model_name="all-MiniLM-L6-v2"
-        )
-        client = chromadb.PersistentClient(path=CHROMA_PATH)
-        _COLLECTION = client.get_collection(
-            name=COLLECTION_NAME,
-            embedding_function=sentence_transformer_ef
-        )
+        _COLLECTION = chromadb.PersistentClient(path=CHROMA_PATH).get_collection(name=COLLECTION_NAME)
     return _COLLECTION
 
-def search_relevant_chunks(query, top_k=3):
-    """Procura os top_k chunks mais semelhantes à pergunta do utilizador."""
-    collection = get_vector_collection()
-    results = collection.query(query_texts=[query], n_results=top_k)
 
-    retrieved_chunks = []
-    for doc, meta, dist in zip(results["documents"][0], results["metadatas"][0], results["distances"][0]):
-        retrieved_chunks.append({
-            "text": doc,
-            "documento": meta["documento"],
-            "pagina": meta["pagina"],
-            "distancia": dist
-        })
-    return retrieved_chunks
+def search_relevant_chunks(query, top_k=3):
+    """Devolve os top_k chunks mais semelhantes (usa o mesmo modelo com que o índice foi criado)."""
+    collection = get_vector_collection()
+    model_name = (collection.metadata or {}).get("embedding_model")
+    if model_name is None:
+        raise RuntimeError("Índice sem 'embedding_model'. Reconstrói-o com: python src/vectorstore.py")
+    results = collection.query(query_embeddings=encode([query], model_name, kind="query"), n_results=top_k)
+
+    return [
+        {"text": doc, "documento": meta["documento"], "pagina": meta["pagina"], "distancia": dist}
+        for doc, meta, dist in zip(results["documents"][0], results["metadatas"][0], results["distances"][0])
+    ]
+
 
 if __name__ == "__main__":
-    test_query = "Qual é o endereço de e-mail para contactar a Comissão de Ética do ISLA?"
-    chunks = search_relevant_chunks(test_query, top_k=3)
-    for idx, chunk in enumerate(chunks, start=1):
-        print(f"#{idx} | Distância: {chunk['distancia']:.4f} | {chunk['documento']} (Pág. {chunk['pagina']})")
-        print(f"Excerto: {chunk['text'][:180]}...\n")
+    q = "Qual é o endereço de e-mail para contactar a Comissão de Ética do ISLA?"
+    for i, c in enumerate(search_relevant_chunks(q, top_k=3), start=1):
+        print(f"#{i} | Distância: {c['distancia']:.4f} | {c['documento']} (Pág. {c['pagina']})")
+        print(f"Excerto: {c['text'][:180]}...\n")

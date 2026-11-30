@@ -12,7 +12,6 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 _CACHED_MODEL = None
 
 def get_best_groq_model(api_key):
-    """Obtém e guarda em cache o modelo de texto ativo na Groq."""
     global _CACHED_MODEL
     if _CACHED_MODEL is not None:
         return _CACHED_MODEL
